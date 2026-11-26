@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import re
@@ -26,14 +27,11 @@ VENV_PY = ROOT / ".venv" / "bin" / "python"
 # Автопереключение на локальное виртуальное окружение .venv при запуске системным python3
 try:
     import numpy as np
-    from huggingface_hub import hf_hub_download, try_to_load_from_cache
-    from safetensors import safe_open
-    from tokenizers import Tokenizer
 except ImportError:
     if VENV_PY.exists() and Path(sys.executable).resolve() != VENV_PY.resolve():
         os.execv(str(VENV_PY), [str(VENV_PY), *sys.argv])
     sys.stderr.write(
-        "Ошибка: не найдены пакеты numpy / safetensors / tokenizers.\n"
+        "Ошибка: не найден пакет numpy.\n"
         f"Запустите через {VENV_PY} или установите зависимости из requirements.txt.\n"
     )
     sys.exit(1)
@@ -42,6 +40,7 @@ INDEX_DIR = ROOT / "index"
 DB_PATH = INDEX_DIR / "search.db"
 EMB_PATH = INDEX_DIR / "embeddings.f16.npy"
 NEMO_EMB_PATH = INDEX_DIR / "nemo1b_256.f16.npy"
+META_GZ_PATH = ROOT / "docs" / "data" / "meta.json.gz"
 NEMO_MODEL = "nvidia/nemotron-3.5-embed-1b"
 NEMO_WORKER_URL = "https://lenin-embed.lenin-pssl.workers.dev/embed"
 WORD_RE = re.compile(r"[0-9a-zа-яё]+", re.IGNORECASE)
@@ -188,23 +187,33 @@ class LeninSearchEngine:
         self.model_name = meta.get("model", "minishlab/potion-multilingual-128M")
         self.total_chunks = int(meta["total_chunks"])
 
-        # Предзагружаем легкие массивы фильтрации (том и флаг примечаний) для мгновенной маскировки
-        rows = self.con.execute(
-            "SELECT id, volume, is_notes, work_title FROM chunks ORDER BY id"
-        ).fetchall()
-        self.chunk_vol = np.array([r[1] for r in rows], dtype=np.uint8)
-        self.chunk_notes = np.array([r[2] for r in rows], dtype=np.uint8)
-        self.chunk_titles = [r[3] for r in rows]
+        # Мгновенная загрузка лёгких массивов фильтрации из сжатого meta.json.gz (350 КБ вместо обхода 192 МБ SQLite)
+        if META_GZ_PATH.exists():
+            mdata = json.loads(gzip.decompress(META_GZ_PATH.read_bytes()).decode("utf-8"))
+            self.chunk_vol = np.array(mdata["chunks"]["vol"], dtype=np.uint8)
+            self.chunk_notes = np.array(mdata["chunks"]["notes"], dtype=np.uint8)
+            works_list = mdata["works"]
+            self.chunk_titles = [works_list[wid][3] for wid in mdata["chunks"]["work"]]
+        else:
+            rows = self.con.execute(
+                "SELECT id, volume, is_notes, work_title FROM chunks ORDER BY id"
+            ).fetchall()
+            self.chunk_vol = np.array([r[1] for r in rows], dtype=np.uint8)
+            self.chunk_notes = np.array([r[2] for r in rows], dtype=np.uint8)
+            self.chunk_titles = [r[3] for r in rows]
 
         self.emb: np.ndarray | None = None
         self.nemo_emb: np.ndarray | None = None
         self.nv_key: str = _load_nvidia_key()
-        self.tokenizer: Tokenizer | None = None
+        self.tokenizer = None
         self.st_file = None
         self.st_slice = None
         if NEMO_EMB_PATH.exists():
             self.nemo_emb = np.load(NEMO_EMB_PATH, mmap_mode="r")
         if load_semantic:
+            from huggingface_hub import hf_hub_download, try_to_load_from_cache
+            from safetensors import safe_open
+            from tokenizers import Tokenizer
             if not EMB_PATH.exists():
                 raise FileNotFoundError(f"Матрица векторов не найдена: {EMB_PATH}")
             self.emb = np.load(EMB_PATH, mmap_mode="r")
