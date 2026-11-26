@@ -1,5 +1,7 @@
-# Python / окружение
+# Python / окружение и секреты
 .venv/
+.env
+.env.*
 __pycache__/
 *.py[cod]
 
