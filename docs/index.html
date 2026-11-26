@@ -74,8 +74,9 @@
           <div class="filter-group">
             <label for="modeSelect">Режим:</label>
             <select id="modeSelect" class="select-ctrl">
-              <option value="hybrid" selected>Гибридный (смысл + слова + фраза)</option>
-              <option value="semantic">Смысловой (нейросетевой)</option>
+              <option value="hybrid" selected>Гибридный (мгновенно + Nemotron 3.5)</option>
+              <option value="nemo">Глубокий смысл (NVIDIA Nemotron 3.5)</option>
+              <option value="semantic">Быстрый локальный (офлайн)</option>
               <option value="lexical">Словарный (по основам слов)</option>
               <option value="exact">Точное вхождение фразы</option>
             </select>
@@ -227,9 +228,9 @@
 
   <footer class="site-footer">
     <div class="container">
-      Поисковая система работает полностью локально в вашем браузере на мультиязычных эмбеддингах
-      <code>potion-multilingual-128M</code> (Matryoshka 128d int8 + инвертированный индекс основ слов).
-      Запросы никуда не отправляются. · <a href="https://github.com/givi5me/lenin" target="_blank" rel="noopener">Исходный код и таблицы в GitHub</a>
+      Двухуровневый поиск: мгновенный браузерный движок (<code>IndexedDB</code> + инвертированный индекс основ + <code>potion-128M</code>)
+      и глубокое контекстное ранжирование <code>nvidia/nemotron-3.5-embed-1b</code> (256d) по всем 55 томам.
+      · <a href="https://github.com/givi5me/lenin" target="_blank" rel="noopener">Исходный код и таблицы в GitHub</a>
     </div>
   </footer>
 

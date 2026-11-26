@@ -166,10 +166,14 @@ OCR **не исправлялись** — иначе потерялась бы �
   `check_table_4_5.py`, `build_ed1_list.py`, `build_index.py`.
 * **Смысловой и полнотекстовый поиск** — `build_search_index.py`
   (нарезка 55 томов на 44 923 смысловых фрагмента с привязкой к тому,
-  печатной странице и заголовку работы; расчёт эмбеддингов
-  `minishlab/potion-multilingual-128M`, сборка `index/search.db` FTS5 +
-  `index/embeddings.f16.npy` и веб-индекса `docs/data/`), `search.py`
-  (CLI для гибридного, векторного и BM25-поиска).
+  печатной странице и заголовку работы; сборка `index/search.db` FTS5 +
+  `index/embeddings.f16.npy` и базового веб-индекса `docs/data/`),
+  `build_nemo_index.py` (контекстная векторизация всех 44 923 фрагментов
+  моделью `nvidia/nemotron-3.5-embed-1b`, `256d`, экспорт в
+  `docs/data/nemo_emb.bin.gz`), `deploy_worker.py` + `worker/worker.js`
+  (защищённый прокси-воркер Cloudflare с Edge-кэшем для запросов
+  пользователей), `search.py` (CLI для глубокого `deep`/`nemo`,
+  автономного `hybrid`/`semantic`, `fts` и точного `exact` поиска).
 
 ### Смысловой поиск (CLI и веб-версия)
 
@@ -180,19 +184,24 @@ python3 -m venv .venv
 
 # Построение локального (SQLite FTS5 + float16) и веб-индекса (docs/data/)
 .venv/bin/python -I tools/build_search_index.py
+.venv/bin/python -I tools/build_nemo_index.py
 
-# Поиск по смыслу и тексту из командной строки
+# Поиск по смыслу и тексту из командной строки (по умолчанию --mode deep: Nemotron 3.5 + FTS5 + точная фраза)
 .venv/bin/python tools/search.py "отмирание государства при переходе к коммунизму"
-.venv/bin/python tools/search.py "борьба с бюрократизмом и проверка исполнения" --mode semantic -k 5
-.venv/bin/python tools/search.py -i   # интерактивный режим (< 20 мс на запрос)
+.venv/bin/python tools/search.py "не следует думать"
+.venv/bin/python tools/search.py "бюрократизм и проверка исполнения" --mode hybrid   # полностью офлайн
+.venv/bin/python tools/search.py -i   # интерактивный режим
 ```
 
-Веб-приложение в `docs/` работает полностью статически на GitHub Pages
-(<https://givi5me.github.io/lenin/>): браузер распаковывает компактный
-словарь Unigram и `int8`-матрицу Matryoshka-векторов (128 измерений) через
-`DecompressionStream('gzip')`, вычисляет вектор запроса локально на
-JavaScript и комбинирует косинусную близость с инвертированным индексом
-основ слов (Reciprocal Rank Fusion).
+Веб-приложение в `docs/` (<https://givi5me.github.io/lenin/>) работает по
+двухступенчатой схеме:
+1. **Мгновенный уровень (`< 50 мс`, кэш в `IndexedDB`):** сразу выдаёт
+   точные вхождения фраз, словарные совпадения и быстрый локальный векторный
+   рейтинг (`potion-multilingual-128M`).
+2. **Глубокий контекстный уровень (`nvidia/nemotron-3.5-embed-1b`, 256d):**
+   через защищённый Cloudflare Worker (`worker/worker.js`, секрет хранится на
+   стороне Cloudflare, повторные запросы отдаются из Edge-кэша) получает
+   вектор запроса и переранжирует все 44 923 фрагмента 55 томов в `int8`.
 
 ### Как устроено сопоставление текстов
 

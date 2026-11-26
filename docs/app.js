@@ -3,6 +3,9 @@
 
   const ASCII_PUNCT_RE = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/g;
   const WORD_RE = /[0-9a-zа-яё]+/gi;
+  const NEMO_WORKER_URL = "https://lenin-embed.lenin-pssl.workers.dev/embed";
+  const IDB_NAME = "lenin_pssl_idb_v2";
+  const IDB_STORE = "blobs";
 
   // Глобальное состояние поискового движка
   const state = {
@@ -15,6 +18,10 @@
     tokScales: null,     // Float32Array(V)
     tokInt8: null,       // Int8Array(V * dim)
     chunkInt8: null,     // Int8Array(N * dim)
+    nemoDim: 256,
+    nemoInt8: null,      // Int8Array(N * 256) — векторы nvidia/nemotron-3.5-embed-1b
+    nemoReadyPromise: null,
+    nemoVecCache: new Map(), // normQuery -> Float32Array(256)
     chunkVol: null,      // Uint8Array(N)
     chunkNotes: null,    // Uint8Array(N)
     workLower: null,     // Array<string>
@@ -25,6 +32,8 @@
     readerStartIdx: 0,
     readerFocusIdx: 0,
     lastQuery: "",
+    searchSeq: 0,
+    abortCtrl: null,
   };
 
   // DOM-элементы
@@ -142,10 +151,101 @@
     return JSON.parse(text);
   }
 
+  // ─────────────────────────── Кэширование распакованного индекса в IndexedDB ───────────────────────────
+  let idbPromise = null;
+  function openIdb() {
+    if (typeof indexedDB === "undefined") return Promise.resolve(null);
+    if (!idbPromise) {
+      idbPromise = new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(IDB_NAME, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(IDB_STORE)) {
+              db.createObjectStore(IDB_STORE);
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    }
+    return idbPromise;
+  }
+
+  async function idbGet(key) {
+    const db = await openIdb();
+    if (!db) return undefined;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, "readonly");
+        const req = tx.objectStore(IDB_STORE).get(key);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(undefined);
+      } catch {
+        resolve(undefined);
+      }
+    });
+  }
+
+  async function idbSet(key, val) {
+    const db = await openIdb();
+    if (!db) return;
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(val, key);
+    } catch {
+      // игнорируем нехватку квоты
+    }
+  }
+
+  async function cachedGzArrayBuffer(url, onBytes) {
+    const hit = await idbGet(url);
+    if (hit instanceof ArrayBuffer && hit.byteLength > 0) {
+      if (onBytes) onBytes(Math.round(hit.byteLength * 0.45));
+      return hit;
+    }
+    const buf = await fetchGzArrayBuffer(url, onBytes);
+    idbSet(url, buf);
+    return buf;
+  }
+
+  async function cachedGzJson(url, onBytes) {
+    const hit = await idbGet(url);
+    if (hit !== undefined && !(hit instanceof ArrayBuffer)) {
+      if (onBytes) onBytes(400_000);
+      return hit;
+    }
+    const obj = await fetchGzJson(url, onBytes);
+    idbSet(url, obj);
+    return obj;
+  }
+
   // ─────────────────────────── Инициализация индекса ───────────────────────────
+  async function loadNemoIndex() {
+    try {
+      const nemoBuf = await cachedGzArrayBuffer("data/nemo_emb.bin.gz");
+      const dv = new DataView(nemoBuf);
+      const nChunks = dv.getUint32(0, true);
+      const dim = dv.getUint32(4, true);
+      state.nemoDim = dim;
+      state.nemoInt8 = new Int8Array(nemoBuf, 8, nChunks * dim);
+      if (state.ready) {
+        el.loaderDetail.textContent = "мгновенный + Nemotron 3.5";
+      }
+      return true;
+    } catch (err) {
+      console.warn("Индекс Nemotron 3.5 недоступен, используется локальный режим:", err);
+      return false;
+    }
+  }
+
   async function loadSearchIndex() {
     const expectedTotalBytes = 19.5 * 1024 * 1024;
     const loadedPerFile = [0, 0, 0, 0, 0];
+    const tStart = performance.now();
 
     function updateProgress(idx, bytes) {
       loadedPerFile[idx] = bytes;
@@ -156,12 +256,15 @@
     }
 
     try {
+      // Запускаем подгрузку матрицы Nemotron 3.5 параллельно
+      state.nemoReadyPromise = loadNemoIndex();
+
       const [meta, vocab, tokBuf, chunkBuf, lexIndex] = await Promise.all([
-        fetchGzJson("data/meta.json.gz", (b) => updateProgress(0, b)),
-        fetchGzJson("data/vocab.json.gz", (b) => updateProgress(1, b)),
-        fetchGzArrayBuffer("data/tok_emb.bin.gz", (b) => updateProgress(2, b)),
-        fetchGzArrayBuffer("data/chunk_emb.bin.gz", (b) => updateProgress(3, b)),
-        fetchGzJson("data/lex_index.json.gz", (b) => updateProgress(4, b)),
+        cachedGzJson("data/meta.json.gz", (b) => updateProgress(0, b)),
+        cachedGzJson("data/vocab.json.gz", (b) => updateProgress(1, b)),
+        cachedGzArrayBuffer("data/tok_emb.bin.gz", (b) => updateProgress(2, b)),
+        cachedGzArrayBuffer("data/chunk_emb.bin.gz", (b) => updateProgress(3, b)),
+        cachedGzJson("data/lex_index.json.gz", (b) => updateProgress(4, b)),
       ]);
 
       state.meta = meta;
@@ -202,14 +305,15 @@
       state.lexIndex = lexIndex;
       state.ready = true;
 
+      const loadMs = Math.round(performance.now() - tStart);
       // Обновляем UI готовности
       el.progressFill.style.width = "100%";
       el.progressTrack.hidden = true;
       el.loaderBox.classList.add("ready");
       el.loaderText.innerHTML =
-        `Индекс готов: <strong>${meta.total_chunks.toLocaleString("ru-RU")}</strong> смысловых фрагментов ` +
+        `Индекс готов за <strong>${loadMs} мс</strong>: <strong>${meta.total_chunks.toLocaleString("ru-RU")}</strong> смысловых фрагментов ` +
         `(<strong>${meta.main_chunks.toLocaleString("ru-RU")}</strong> — основной текст В. И. Ленина) · 55 томов`;
-      el.loaderDetail.textContent = "поиск в браузере";
+      el.loaderDetail.textContent = state.nemoInt8 ? "мгновенный + Nemotron 3.5" : "подключение Nemotron 3.5…";
       el.searchSubmitBtn.disabled = false;
       el.searchSubmitBtn.textContent = "Найти";
 
@@ -379,7 +483,7 @@
     return new RegExp(`(^|[^0-9a-zа-яё])(${parts.join("[^0-9a-zа-яё]+")})(?=$|[^0-9a-zа-яё])`, "i");
   }
 
-  function makeResultItem(cid, finalScore, semRankMap, lexRankMap, isExact = false) {
+  function makeResultItem(cid, finalScore, semRankMap, lexRankMap, isExact = false, nemoCos = null) {
     const sem = semRankMap.get(cid);
     const lex = lexRankMap.get(cid);
     const wid = state.meta.chunks.work[cid];
@@ -394,9 +498,120 @@
       localIdx: state.meta.chunks.lidx[cid],
       score: finalScore,
       semCos: sem ? sem[1] : null,
+      nemoCos,
       hasLex: Boolean(lex),
       isExact,
     };
+  }
+
+  async function fetchNemoQueryVector(query, signal) {
+    const normKey = query.trim().toLowerCase().replace(/\s+/g, " ");
+    if (state.nemoVecCache.has(normKey)) {
+      return { vec: state.nemoVecCache.get(normKey), cached: true };
+    }
+    const resp = await fetch(NEMO_WORKER_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ q: query }),
+      signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`Worker HTTP ${resp.status}`);
+    }
+    const data = await resp.json();
+    if (!Array.isArray(data.v)) {
+      throw new Error("Bad worker response");
+    }
+    const vec = Float32Array.from(data.v);
+    state.nemoVecCache.set(normKey, vec);
+    return { vec, cached: Boolean(data.cached) };
+  }
+
+  function rankWithNemotron(qVec256, query, effectiveMode, limit, mask, semRankMap, lexRankMap, exactCidSet) {
+    const t0 = performance.now();
+    const nChunks = state.meta.total_chunks;
+    const dim = state.nemoDim;
+    const nInt8 = state.nemoInt8;
+    const workIds = state.meta.chunks.work;
+
+    const qScaled = new Float32Array(dim);
+    for (let d = 0; d < dim; d++) qScaled[d] = qVec256[d] / 127.0;
+
+    const nemoScores = new Float32Array(nChunks);
+    const validIds = [];
+    for (let cid = 0; cid < nChunks; cid++) {
+      if (!mask[cid]) continue;
+      let dot = 0.0;
+      const off = cid * dim;
+      for (let d = 0; d < dim; d++) {
+        dot += nInt8[off + d] * qScaled[d];
+      }
+      nemoScores[cid] = dot;
+      validIds.push(cid);
+    }
+
+    validIds.sort((a, b) => nemoScores[b] - nemoScores[a]);
+    const nemoTopN = Math.max(limit * 12, 180);
+    const nemoRankMap = new Map();
+    const take = Math.min(nemoTopN, validIds.length);
+    for (let r = 0; r < take; r++) {
+      const cid = validIds[r];
+      nemoRankMap.set(cid, [r + 1, nemoScores[cid]]);
+    }
+
+    if (effectiveMode === "nemo") {
+      const items = validIds.slice(0, limit).map((cid) =>
+        makeResultItem(cid, nemoScores[cid], semRankMap, lexRankMap, exactCidSet.has(cid), nemoScores[cid])
+      );
+      return { items, ms: performance.now() - t0 };
+    }
+
+    // Гибридное слияние: точная фраза + Nemotron 3.5 (основной смысловой сигнал) + лексика + локальный вектор
+    const rrfK = 45.0;
+    const titleStems = extractQueryStems(query, 5, 4);
+    const union = new Set([
+      ...exactCidSet,
+      ...nemoRankMap.keys(),
+      ...lexRankMap.keys(),
+      ...Array.from(semRankMap.keys()).slice(0, 60),
+    ]);
+
+    const scored = [];
+    let exactRankPos = 0;
+    for (const cid of union) {
+      let sc = 0.0;
+      if (exactCidSet.has(cid)) {
+        exactRankPos++;
+        sc += 3.0 / (10.0 + exactRankPos);
+      }
+      const nm = nemoRankMap.get(cid);
+      if (nm) {
+        sc += 1.65 / (rrfK + nm[0]) + Math.max(0, nm[1]) * 0.025;
+      }
+      const lex = lexRankMap.get(cid);
+      if (lex) {
+        sc += 1.0 / (rrfK + lex[0]);
+      }
+      const sem = semRankMap.get(cid);
+      if (sem) {
+        sc += 0.35 / (rrfK + sem[0]);
+      }
+      if (titleStems.length > 0) {
+        const wt = state.workLower[workIds[cid]];
+        let th = 0;
+        for (const st of titleStems) {
+          if (wt.includes(st)) th++;
+        }
+        if (th > 0) sc += 0.005 * th;
+      }
+      scored.push([sc, cid]);
+    }
+
+    scored.sort((a, b) => b[0] - a[0]);
+    const items = scored.slice(0, limit).map(([finalSc, cid]) =>
+      makeResultItem(cid, finalSc, semRankMap, lexRankMap, exactCidSet.has(cid), nemoScores[cid])
+    );
+    return { items, ms: performance.now() - t0 };
   }
 
   function runSearchEngine(query, mode, limit, volAllowed, withNotes) {
@@ -420,7 +635,7 @@
     const semTopN = Math.max(limit * 10, 160);
     const semRankMap = new Map(); // cid -> [rank1, cos]
 
-    if (effectiveMode === "semantic" || effectiveMode === "hybrid") {
+    if (effectiveMode === "semantic" || effectiveMode === "hybrid" || effectiveMode === "nemo") {
       const qVec = encodeQuery128(query);
       const qScaled = new Float32Array(dim);
       for (let d = 0; d < dim; d++) qScaled[d] = qVec[d] / 127.0;
@@ -512,7 +727,7 @@
 
     // 4. Итоговое слияние (RRF в гибридном режиме)
     const scored = [];
-    if (effectiveMode === "semantic") {
+    if (effectiveMode === "semantic" || effectiveMode === "nemo") {
       for (const [cid, [, cos]] of semRankMap.entries()) {
         scored.push([cos, cid]);
       }
@@ -563,11 +778,11 @@
     };
   }
 
-  // ─────────────────────────── Загрузка текстов тома (ленивый кэш) ───────────────────────────
+  // ─────────────────────────── Загрузка текстов тома (ленивый кэш + IndexedDB) ───────────────────────────
   function loadVolumeTexts(vol) {
     if (!state.volCache.has(vol)) {
       const vStr = String(vol).padStart(2, "0");
-      const p = fetchGzJson(`data/vols/v${vStr}.json.gz`);
+      const p = cachedGzJson(`data/vols/v${vStr}.json.gz`);
       state.volCache.set(vol, p);
     }
     return state.volCache.get(vol);
@@ -611,93 +826,16 @@
     return safe.replace(re, "<mark>$1</mark>");
   }
 
-  async function executeSearch(updateUrl = true) {
-    if (!state.ready) return;
-    const query = el.queryInput.value.trim();
-    el.clearQueryBtn.hidden = query.length === 0;
-    if (!query) {
-      el.resultsSummary.hidden = true;
-      el.resultsContainer.innerHTML = "";
-      return;
-    }
-
-    state.lastQuery = query;
-    const mode = el.modeSelect.value;
-    const limit = parseInt(el.limitSelect.value, 10) || 15;
-    const volAllowed = parseVolumeFilter();
-    const withNotes = el.withNotesCheck.checked;
-
-    if (updateUrl) {
-      const params = new URLSearchParams();
-      params.set("q", query);
-      if (mode !== "hybrid") params.set("m", mode);
-      if (withNotes) params.set("notes", "1");
-      history.replaceState(null, "", `#${params.toString()}`);
-    }
-
-    const res = runSearchEngine(query, mode, limit, volAllowed, withNotes);
-    let items = res.items;
-    const { effectiveMode, fullStemHits, indexedStemsCount, mask, semRankMap, lexRankMap } = res;
-
-    // Проверка точного вхождения фразы по текстам кандидатов (для фраз из 2+ слов или режима exact)
-    const phraseRe = buildExactPhraseRegex(query);
-    const qWords = extractQueryWords(query, 1);
-    if (phraseRe && effectiveMode !== "semantic" && (qWords.length >= 2 || effectiveMode === "exact")) {
-      let candsToCheck = [];
-      if (indexedStemsCount > 0) {
-        const candSet = new Set([
-          ...fullStemHits.slice(0, effectiveMode === "exact" ? 400 : 80),
-          ...items.map((it) => it.cid),
-        ]);
-        candsToCheck = Array.from(candSet);
-      } else if (effectiveMode === "exact") {
-        // Если фраза состоит только из коротких/сверхчастотных слов (не вошедших в индекс основ)
-        for (let cid = 0; cid < state.meta.total_chunks; cid++) {
-          if (mask[cid]) candsToCheck.push(cid);
-        }
-      }
-
-      if (candsToCheck.length > 0) {
-        const candVols = Array.from(new Set(candsToCheck.map((cid) => state.chunkVol[cid])));
-        try {
-          await Promise.all(candVols.map((v) => loadVolumeTexts(v)));
-          const exactMatchedItems = [];
-          const exactCidSet = new Set();
-          for (const cid of candsToCheck) {
-            const vTexts = await loadVolumeTexts(state.chunkVol[cid]);
-            const txt = vTexts[state.meta.chunks.lidx[cid]] || "";
-            const wTitle = state.meta.works[state.meta.chunks.work[cid]][3];
-            if (phraseRe.test(txt) || phraseRe.test(wTitle)) {
-              exactCidSet.add(cid);
-              exactMatchedItems.push(makeResultItem(cid, 1000.0, semRankMap, lexRankMap, true));
-            }
-          }
-          if (effectiveMode === "exact") {
-            items = exactMatchedItems.slice(0, limit);
-          } else if (exactMatchedItems.length > 0) {
-            const rest = items.filter((it) => !exactCidSet.has(it.cid));
-            items = [...exactMatchedItems, ...rest].slice(0, limit);
-          }
-        } catch (err) {
-          console.error(err);
-        }
-      } else if (effectiveMode === "exact") {
-        items = [];
-      }
-    }
-
+  async function renderResultsItems(items, query, summaryHtml) {
     el.resultsSummary.hidden = false;
     if (items.length === 0) {
-      el.resultsSummary.innerHTML = `<span>По запросу «<strong>${escapeHtml(query)}</strong>» ничего не найдено. Попробуйте гибридный или смысловой режим.</span>`;
+      el.resultsSummary.innerHTML = `<span>По запросу «<strong>${escapeHtml(query)}</strong>» ничего не найдено. Попробуйте гибридный или глубокий смысловой режим.</span>`;
       el.resultsContainer.innerHTML = "";
       return;
     }
 
-    el.resultsSummary.innerHTML =
-      `<span>Показаны лучшие <strong>${items.length}</strong> совпадений по запросу «<strong>${escapeHtml(query)}</strong>»</span>` +
-      `<span>Расчёт по 55 томам: <strong>${res.elapsedMs.toFixed(1)} мс</strong></span>`;
+    el.resultsSummary.innerHTML = summaryHtml;
 
-    // Подгружаем тексты только тех томов, которые попали в выдачу
     const neededVols = Array.from(new Set(items.map((it) => it.vol)));
     try {
       await Promise.all(neededVols.map((v) => loadVolumeTexts(v)));
@@ -717,8 +855,10 @@
       if (it.isExact) {
         badges.push(`<span class="badge badge-exact">точная фраза</span>`);
       }
-      if (it.semCos !== null) {
-        badges.push(`<span class="badge badge-sem" title="Косинусная близость векторов">смысл: ${it.semCos.toFixed(3)}</span>`);
+      if (it.nemoCos !== null && it.nemoCos !== undefined) {
+        badges.push(`<span class="badge badge-nemo" title="NVIDIA Nemotron 3.5 (256d)">Nemotron: ${it.nemoCos.toFixed(3)}</span>`);
+      } else if (it.semCos !== null) {
+        badges.push(`<span class="badge badge-sem" title="Локальная близость векторов">смысл: ${it.semCos.toFixed(3)}</span>`);
       }
       if (it.hasLex && !it.isExact) {
         badges.push(`<span class="badge badge-lex">словарное совпадение</span>`);
@@ -750,6 +890,133 @@
       `);
     }
     el.resultsContainer.innerHTML = htmlParts.join("");
+  }
+
+  async function executeSearch(updateUrl = true) {
+    if (!state.ready) return;
+    const query = el.queryInput.value.trim();
+    el.clearQueryBtn.hidden = query.length === 0;
+    if (!query) {
+      el.resultsSummary.hidden = true;
+      el.resultsContainer.innerHTML = "";
+      return;
+    }
+
+    if (state.abortCtrl) {
+      state.abortCtrl.abort();
+      state.abortCtrl = null;
+    }
+    const seq = ++state.searchSeq;
+
+    state.lastQuery = query;
+    const mode = el.modeSelect.value;
+    const limit = parseInt(el.limitSelect.value, 10) || 15;
+    const volAllowed = parseVolumeFilter();
+    const withNotes = el.withNotesCheck.checked;
+
+    if (updateUrl) {
+      const params = new URLSearchParams();
+      params.set("q", query);
+      if (mode !== "hybrid") params.set("m", mode);
+      if (withNotes) params.set("notes", "1");
+      history.replaceState(null, "", `#${params.toString()}`);
+    }
+
+    // ЭТАП 1: Мгновенный локальный расчёт (< 50 мс)
+    const res = runSearchEngine(query, mode, limit, volAllowed, withNotes);
+    let items = res.items;
+    const { effectiveMode, fullStemHits, indexedStemsCount, mask, semRankMap, lexRankMap } = res;
+    const exactCidSet = new Set();
+
+    // Проверка точного вхождения фразы по текстам кандидатов (для фраз из 2+ слов или режима exact)
+    const phraseRe = buildExactPhraseRegex(query);
+    const qWords = extractQueryWords(query, 1);
+    if (phraseRe && effectiveMode !== "semantic" && effectiveMode !== "nemo" && (qWords.length >= 2 || effectiveMode === "exact")) {
+      let candsToCheck = [];
+      if (indexedStemsCount > 0) {
+        const candSet = new Set([
+          ...fullStemHits.slice(0, effectiveMode === "exact" ? 400 : 80),
+          ...items.map((it) => it.cid),
+        ]);
+        candsToCheck = Array.from(candSet);
+      } else if (effectiveMode === "exact") {
+        for (let cid = 0; cid < state.meta.total_chunks; cid++) {
+          if (mask[cid]) candsToCheck.push(cid);
+        }
+      }
+
+      if (candsToCheck.length > 0) {
+        const candVols = Array.from(new Set(candsToCheck.map((cid) => state.chunkVol[cid])));
+        try {
+          await Promise.all(candVols.map((v) => loadVolumeTexts(v)));
+          const exactMatchedItems = [];
+          for (const cid of candsToCheck) {
+            const vTexts = await loadVolumeTexts(state.chunkVol[cid]);
+            const txt = vTexts[state.meta.chunks.lidx[cid]] || "";
+            const wTitle = state.meta.works[state.meta.chunks.work[cid]][3];
+            if (phraseRe.test(txt) || phraseRe.test(wTitle)) {
+              exactCidSet.add(cid);
+              exactMatchedItems.push(makeResultItem(cid, 1000.0, semRankMap, lexRankMap, true));
+            }
+          }
+          if (seq !== state.searchSeq) return;
+          if (effectiveMode === "exact") {
+            items = exactMatchedItems.slice(0, limit);
+          } else if (exactMatchedItems.length > 0) {
+            const rest = items.filter((it) => !exactCidSet.has(it.cid));
+            items = [...exactMatchedItems, ...rest].slice(0, limit);
+          }
+        } catch (err) {
+          console.error(err);
+        }
+      } else if (effectiveMode === "exact") {
+        items = [];
+      }
+    }
+
+    const wantsNemo = effectiveMode === "hybrid" || effectiveMode === "nemo";
+    const stage1Note = wantsNemo
+      ? `<span>Мгновенный ответ: <strong>${res.elapsedMs.toFixed(1)} мс</strong> · уточнение Nemotron 3.5…</span>`
+      : `<span>Расчёт по 55 томам: <strong>${res.elapsedMs.toFixed(1)} мс</strong></span>`;
+
+    await renderResultsItems(
+      items,
+      query,
+      `<span>Показаны лучшие <strong>${items.length}</strong> совпадений по запросу «<strong>${escapeHtml(query)}</strong>»</span>${stage1Note}`
+    );
+    if (seq !== state.searchSeq || !wantsNemo) return;
+
+    // ЭТАП 2: Глубокое контекстное уточнение через NVIDIA Nemotron 3.5 (256d)
+    const ctrl = new AbortController();
+    state.abortCtrl = ctrl;
+    try {
+      const tNemo0 = performance.now();
+      const [, qData] = await Promise.all([
+        state.nemoReadyPromise,
+        fetchNemoQueryVector(query, ctrl.signal),
+      ]);
+      if (seq !== state.searchSeq || !state.nemoInt8) return;
+
+      const nemoRes = rankWithNemotron(
+        qData.vec, query, effectiveMode, limit, mask, semRankMap, lexRankMap, exactCidSet
+      );
+      const totalNemoMs = performance.now() - tNemo0;
+      const cacheTag = qData.cached ? "кэш Edge" : "API";
+      await renderResultsItems(
+        nemoRes.items,
+        query,
+        `<span>Найдено <strong>${nemoRes.items.length}</strong> лучших совпадений по запросу «<strong>${escapeHtml(query)}</strong>»</span>` +
+          `<span>Мгновенно: <strong>${res.elapsedMs.toFixed(0)} мс</strong> · Nemotron 3.5 (${cacheTag}): <strong>${totalNemoMs.toFixed(0)} мс</strong></span>`
+      );
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      console.warn("Nemotron 3.5 недоступен, сохранены мгновенные результаты:", err);
+      if (seq === state.searchSeq && items.length > 0) {
+        el.resultsSummary.innerHTML =
+          `<span>Показаны лучшие <strong>${items.length}</strong> совпадений по запросу «<strong>${escapeHtml(query)}</strong>»</span>` +
+          `<span>Автономный расчёт по 55 томам: <strong>${res.elapsedMs.toFixed(1)} мс</strong></span>`;
+      }
+    }
   }
 
   // ─────────────────────────── Модальное окно чтения тома ───────────────────────────
@@ -934,7 +1201,7 @@
     const q = params.get("q");
     const m = params.get("m");
     const notes = params.get("notes");
-    if (m && ["hybrid", "semantic", "lexical", "exact"].includes(m)) {
+    if (m && ["hybrid", "nemo", "semantic", "lexical", "exact"].includes(m)) {
       el.modeSelect.value = m;
     }
     if (notes === "1") {

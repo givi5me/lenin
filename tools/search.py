@@ -17,6 +17,7 @@ import re
 import sqlite3
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -40,7 +41,22 @@ except ImportError:
 INDEX_DIR = ROOT / "index"
 DB_PATH = INDEX_DIR / "search.db"
 EMB_PATH = INDEX_DIR / "embeddings.f16.npy"
+NEMO_EMB_PATH = INDEX_DIR / "nemo1b_256.f16.npy"
+NEMO_MODEL = "nvidia/nemotron-3.5-embed-1b"
+NEMO_WORKER_URL = "https://lenin-embed.lenin-pssl.workers.dev/embed"
 WORD_RE = re.compile(r"[0-9a-zа-яё]+", re.IGNORECASE)
+
+
+def _load_nvidia_key() -> str:
+    k = os.environ.get("NVIDIA_API_KEY", "").strip()
+    if k:
+        return k
+    for p in (ROOT / ".env", Path.home() / ".env"):
+        if p.exists():
+            for ln in p.read_text(encoding="utf-8").splitlines():
+                if ln.startswith("NVIDIA_API_KEY="):
+                    return ln.split("=", 1)[1].strip()
+    return ""
 
 
 def parse_vol_spec(spec: str | None) -> set[int] | None:
@@ -181,9 +197,13 @@ class LeninSearchEngine:
         self.chunk_titles = [r[3] for r in rows]
 
         self.emb: np.ndarray | None = None
+        self.nemo_emb: np.ndarray | None = None
+        self.nv_key: str = _load_nvidia_key()
         self.tokenizer: Tokenizer | None = None
         self.st_file = None
         self.st_slice = None
+        if NEMO_EMB_PATH.exists():
+            self.nemo_emb = np.load(NEMO_EMB_PATH, mmap_mode="r")
         if load_semantic:
             if not EMB_PATH.exists():
                 raise FileNotFoundError(f"Матрица векторов не найдена: {EMB_PATH}")
@@ -197,6 +217,37 @@ class LeninSearchEngine:
             self.tokenizer = Tokenizer.from_file(tok_path)
             self.st_file = safe_open(st_path, framework="np")
             self.st_slice = self.st_file.get_slice("embeddings")
+
+    def _encode_nemo_query(self, query: str) -> np.ndarray:
+        if self.nv_key:
+            body = json.dumps({
+                "input": [query],
+                "model": NEMO_MODEL,
+                "input_type": "query",
+                "dimensions": 256,
+                "encoding_format": "float",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "https://integrate.api.nvidia.com/v1/embeddings",
+                data=body,
+                headers={"Authorization": f"Bearer {self.nv_key}", "Content-Type": "application/json"},
+            )
+            resp = json.loads(urllib.request.urlopen(req, timeout=25).read().decode("utf-8"))
+            vec = np.array(resp["data"][0]["embedding"], dtype=np.float32)
+        else:
+            req = urllib.request.Request(
+                NEMO_WORKER_URL,
+                data=json.dumps({"q": query}).encode("utf-8"),
+                headers={
+                    "Origin": "https://givi5me.github.io",
+                    "Content-Type": "application/json",
+                    "User-Agent": "Mozilla/5.0",
+                },
+            )
+            resp = json.loads(urllib.request.urlopen(req, timeout=25).read().decode("utf-8"))
+            vec = np.array(resp["v"], dtype=np.float32)
+        norm = float(np.linalg.norm(vec))
+        return vec / norm if norm > 0 else vec
 
     def _encode_query(self, query: str) -> np.ndarray:
         assert self.tokenizer is not None and self.st_slice is not None
@@ -248,7 +299,7 @@ class LeninSearchEngine:
 
         effective_mode = "exact" if (mode == "exact" or is_quoted_phrase(query)) else mode
 
-        if effective_mode in ("exact", "fts", "hybrid"):
+        if effective_mode in ("exact", "fts", "hybrid", "deep"):
             ex_q = build_exact_fts_query(query)
             if ex_q:
                 try:
@@ -266,9 +317,12 @@ class LeninSearchEngine:
                         epos += 1
                         exact_ranks[cid] = (epos, float(r["score"]))
 
-        if effective_mode in ("semantic", "hybrid"):
-            assert self.emb is not None
-            q_vec = self._encode_query(query)
+        if effective_mode in ("semantic", "hybrid", "nemo", "deep"):
+            use_nemo = effective_mode in ("nemo", "deep")
+            active_emb = self.nemo_emb if use_nemo else self.emb
+            if active_emb is None:
+                raise FileNotFoundError("Векторный индекс не найден для выбранного режима.")
+            q_vec = self._encode_nemo_query(query) if use_nemo else self._encode_query(query)
             # Считаем косинусную близость блоками в float32 без аллокации полной копии матрицы
             scores = np.full(self.total_chunks, -2.0, dtype=np.float32)
             step = 8192
@@ -277,7 +331,7 @@ class LeninSearchEngine:
                 sub_mask = mask[s:e]
                 if not np.any(sub_mask):
                     continue
-                block = self.emb[s:e].astype(np.float32)
+                block = active_emb[s:e].astype(np.float32)
                 dots = block @ q_vec
                 dots[~sub_mask] = -2.0
                 scores[s:e] = dots
@@ -291,7 +345,7 @@ class LeninSearchEngine:
                     if sc > -1.5:
                         sem_ranks[int(cid)] = (rank_idx + 1, sc)
 
-        if effective_mode in ("fts", "hybrid"):
+        if effective_mode in ("fts", "hybrid", "deep"):
             fts_q = build_fts_query(query)
             if fts_q:
                 sql = (
@@ -315,7 +369,7 @@ class LeninSearchEngine:
         scored_ids: list[tuple[float, int]] = []
         if effective_mode == "exact":
             scored_ids = [(sc, cid) for cid, (_, sc) in exact_ranks.items()]
-        elif effective_mode == "semantic":
+        elif effective_mode in ("semantic", "nemo"):
             scored_ids = [(sc, cid) for cid, (_, sc) in sem_ranks.items()]
         elif effective_mode == "fts":
             all_lex = set(exact_ranks.keys()) | set(fts_ranks.keys())
@@ -419,8 +473,8 @@ def main() -> int:
     )
     ap.add_argument("query", nargs="*", help="Поисковый запрос (по смыслу или цитате)")
     ap.add_argument(
-        "-m", "--mode", choices=["hybrid", "semantic", "fts", "exact"], default="hybrid",
-        help="Режим поиска: hybrid (по умолчанию), semantic (векторный), fts (BM25), exact (точная фраза)"
+        "-m", "--mode", choices=["deep", "nemo", "hybrid", "semantic", "fts", "exact"], default="deep",
+        help="Режим: deep (Nemotron 3.5 + FTS5 + фраза, по умолчанию), nemo (только Nemotron 3.5), hybrid (локальный офлайн), semantic, fts, exact"
     )
     ap.add_argument("-k", "--top", type=int, default=10, help="Число результатов (по умолчанию 10)")
     ap.add_argument("--vol", type=str, default=None, help="Фильтр томов, напр. '33' или '31-35' или '1,2,33'")
@@ -431,11 +485,15 @@ def main() -> int:
     args = ap.parse_args()
 
     vols = parse_vol_spec(args.vol)
-    engine = LeninSearchEngine(load_semantic=(args.mode != "fts"))
+    # Если индекс Nemotron не собран или нет сети, мягко переключаем deep -> hybrid
+    effective_start_mode = args.mode
+    if effective_start_mode in ("deep", "nemo") and not NEMO_EMB_PATH.exists():
+        effective_start_mode = "hybrid" if effective_start_mode == "deep" else "semantic"
+    engine = LeninSearchEngine(load_semantic=(effective_start_mode in ("hybrid", "semantic")))
 
     if args.interactive or not args.query:
         print(
-            f"Интерактивный поиск по 55 томам ПССЛ ({engine.total_chunks:,} фрагментов, режим={args.mode}).\n"
+            f"Интерактивный поиск по 55 томам ПССЛ ({engine.total_chunks:,} фрагментов, режим={effective_start_mode}).\n"
             "Введите запрос или :q для выхода."
         )
         while True:
@@ -447,22 +505,22 @@ def main() -> int:
             if not q or q in (":q", "exit", "quit"):
                 break
             res, ms = engine.search(
-                q, mode=args.mode, top_k=args.top,
+                q, mode=effective_start_mode, top_k=args.top,
                 vols=vols, with_notes=args.with_notes, work_substr=args.work,
             )
-            print_results(q, res, ms, args.mode)
+            print_results(q, res, ms, effective_start_mode)
         return 0
 
     query_str = " ".join(args.query).strip()
     res, ms = engine.search(
-        query_str, mode=args.mode, top_k=args.top,
+        query_str, mode=effective_start_mode, top_k=args.top,
         vols=vols, with_notes=args.with_notes, work_substr=args.work,
     )
     if args.json:
-        print(json.dumps({"query": query_str, "mode": args.mode, "elapsed_ms": round(ms, 2), "results": res},
+        print(json.dumps({"query": query_str, "mode": effective_start_mode, "elapsed_ms": round(ms, 2), "results": res},
                          ensure_ascii=False, indent=2))
     else:
-        print_results(query_str, res, ms, args.mode)
+        print_results(query_str, res, ms, effective_start_mode)
     return 0
 
 

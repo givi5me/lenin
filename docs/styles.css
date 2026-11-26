@@ -420,6 +420,14 @@ a:hover {
   background: var(--badge-sem-bg);
   color: var(--badge-sem-fg);
 }
+.badge-nemo {
+  background: #eae4f8;
+  color: #45278a;
+}
+[data-theme="dark"] .badge-nemo {
+  background: #2b2247;
+  color: #c5b3f9;
+}
 .badge-lex {
   background: var(--badge-lex-bg);
   color: var(--badge-lex-fg);
