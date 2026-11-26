@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Локальный семантический, полнотекстовый (FTS5) и гибридный поиск
+по всем 55 томам 5-го издания Полного собрания сочинений В. И. Ленина.
+
+Примеры запуска:
+    .venv/bin/python tools/search.py "отмирание государства при коммунизме"
+    .venv/bin/python tools/search.py "электрификация всей страны" --mode semantic -k 5
+    .venv/bin/python tools/search.py "шаг вперед два шага назад" --mode fts --vol 8
+    .venv/bin/python tools/search.py -i   # интерактивный режим (мгновенные ответы)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+VENV_PY = ROOT / ".venv" / "bin" / "python"
+
+# Автопереключение на локальное виртуальное окружение .venv при запуске системным python3
+try:
+    import numpy as np
+    from huggingface_hub import hf_hub_download, try_to_load_from_cache
+    from safetensors import safe_open
+    from tokenizers import Tokenizer
+except ImportError:
+    if VENV_PY.exists() and Path(sys.executable).resolve() != VENV_PY.resolve():
+        os.execv(str(VENV_PY), [str(VENV_PY), *sys.argv])
+    sys.stderr.write(
+        "Ошибка: не найдены пакеты numpy / safetensors / tokenizers.\n"
+        f"Запустите через {VENV_PY} или установите зависимости из requirements.txt.\n"
+    )
+    sys.exit(1)
+
+INDEX_DIR = ROOT / "index"
+DB_PATH = INDEX_DIR / "search.db"
+EMB_PATH = INDEX_DIR / "embeddings.f16.npy"
+WORD_RE = re.compile(r"[0-9a-zа-яё]+", re.IGNORECASE)
+
+
+def parse_vol_spec(spec: str | None) -> set[int] | None:
+    if not spec:
+        return None
+    vols: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            for v in range(int(a), int(b) + 1):
+                if 1 <= v <= 55:
+                    vols.add(v)
+        else:
+            v = int(part)
+            if 1 <= v <= 55:
+                vols.add(v)
+    return vols or None
+
+
+def build_fts_query(query: str, exact_phrase: bool = False) -> str:
+    words = [w for w in WORD_RE.findall(query.lower()) if len(w) >= 2]
+    if not words:
+        return ""
+    if exact_phrase or (query.strip().startswith('"') and query.strip().endswith('"')):
+        return '"' + " ".join(words) + '"'
+    # Используем префикс по основе слова (первые 5-7 букв) с оператором OR для устойчивости к падежам
+    terms = []
+    for w in words:
+        stem = w[:6] if len(w) >= 7 else (w[:5] if len(w) >= 6 else w)
+        terms.append(f'"{stem}"*')
+    if len(terms) == 1:
+        return terms[0]
+    # Комбинация: приоритет совпадению всех основ + мягкий OR
+    and_part = "(" + " AND ".join(terms) + ")"
+    or_part = "(" + " OR ".join(terms) + ")"
+    return f"{and_part} OR {or_part}"
+
+
+def highlight_snippet(text: str, query: str, max_chars: int = 460) -> str:
+    clean = re.sub(r"\s+", " ", text).strip()
+    q_words = [w.lower().replace("ё", "е") for w in WORD_RE.findall(query) if len(w) >= 3]
+    stems = [w[:5] for w in q_words]
+
+    best_pos = 0
+    if stems:
+        low = clean.lower().replace("ё", "е")
+        for st in stems:
+            idx = low.find(st)
+            if idx != -1:
+                best_pos = max(0, idx - 90)
+                break
+
+    if best_pos > 0:
+        space_idx = clean.find(" ", best_pos)
+        if 0 < space_idx < best_pos + 25:
+            best_pos = space_idx + 1
+    snippet = clean[best_pos:best_pos + max_chars]
+    if best_pos > 0:
+        snippet = "… " + snippet
+    if best_pos + max_chars < len(clean):
+        last_sp = snippet.rfind(" ")
+        if last_sp > max_chars - 40:
+            snippet = snippet[:last_sp]
+        snippet = snippet + " …"
+
+    if stems and sys.stdout.isatty():
+        pat = re.compile(
+            r"\b(" + "|".join(re.escape(st) + r"[а-яёa-z0-9]*" for st in stems) + r")",
+            re.IGNORECASE,
+        )
+        snippet = pat.sub(r"\033[1;33m\1\033[0m", snippet)
+    return snippet
+
+
+class LeninSearchEngine:
+    def __init__(self, load_semantic: bool = True) -> None:
+        if not DB_PATH.exists():
+            raise FileNotFoundError(
+                f"Индекс не найден: {DB_PATH}\nСначала выполните: .venv/bin/python tools/build_search_index.py"
+            )
+        self.con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        self.con.row_factory = sqlite3.Row
+        meta = dict(self.con.execute("SELECT key, value FROM meta").fetchall())
+        self.model_name = meta.get("model", "minishlab/potion-multilingual-128M")
+        self.total_chunks = int(meta["total_chunks"])
+
+        # Предзагружаем легкие массивы фильтрации (том и флаг примечаний) для мгновенной маскировки
+        rows = self.con.execute(
+            "SELECT id, volume, is_notes, work_title FROM chunks ORDER BY id"
+        ).fetchall()
+        self.chunk_vol = np.array([r[1] for r in rows], dtype=np.uint8)
+        self.chunk_notes = np.array([r[2] for r in rows], dtype=np.uint8)
+        self.chunk_titles = [r[3] for r in rows]
+
+        self.emb: np.ndarray | None = None
+        self.tokenizer: Tokenizer | None = None
+        self.st_file = None
+        self.st_slice = None
+        if load_semantic:
+            if not EMB_PATH.exists():
+                raise FileNotFoundError(f"Матрица векторов не найдена: {EMB_PATH}")
+            self.emb = np.load(EMB_PATH, mmap_mode="r")
+            tok_path = try_to_load_from_cache(self.model_name, "tokenizer.json")
+            st_path = try_to_load_from_cache(self.model_name, "model.safetensors")
+            if not isinstance(tok_path, str):
+                tok_path = hf_hub_download(self.model_name, "tokenizer.json")
+            if not isinstance(st_path, str):
+                st_path = hf_hub_download(self.model_name, "model.safetensors")
+            self.tokenizer = Tokenizer.from_file(tok_path)
+            self.st_file = safe_open(st_path, framework="np")
+            self.st_slice = self.st_file.get_slice("embeddings")
+
+    def _encode_query(self, query: str) -> np.ndarray:
+        assert self.tokenizer is not None and self.st_slice is not None
+        ids = [tid for tid in self.tokenizer.encode(query, add_special_tokens=False).ids if tid != 1]
+        if not ids:
+            return np.zeros(256, dtype=np.float32)
+        rows = np.vstack([self.st_slice[tid:tid + 1] for tid in ids]).astype(np.float32)
+        vec = rows.mean(axis=0)
+        norm = float(np.linalg.norm(vec))
+        return vec / norm if norm > 0 else vec
+
+    def _build_mask(
+        self,
+        vols: set[int] | None,
+        with_notes: bool,
+        work_substr: str | None,
+    ) -> np.ndarray:
+        mask = np.ones(self.total_chunks, dtype=bool)
+        if not with_notes:
+            mask &= self.chunk_notes == 0
+        if vols:
+            vol_mask = np.isin(self.chunk_vol, list(vols))
+            mask &= vol_mask
+        if work_substr:
+            needle = work_substr.lower().replace("ё", "е")
+            w_mask = np.fromiter(
+                (needle in t.lower().replace("ё", "е") for t in self.chunk_titles),
+                dtype=bool,
+                count=self.total_chunks,
+            )
+            mask &= w_mask
+        return mask
+
+    def search(
+        self,
+        query: str,
+        mode: str = "hybrid",
+        top_k: int = 10,
+        vols: set[int] | None = None,
+        with_notes: bool = False,
+        work_substr: str | None = None,
+    ) -> tuple[list[dict], float]:
+        t0 = time.perf_counter()
+        mask = self._build_mask(vols, with_notes, work_substr)
+
+        sem_ranks: dict[int, tuple[int, float]] = {}
+        fts_ranks: dict[int, tuple[int, float]] = {}
+
+        if mode in ("semantic", "hybrid"):
+            assert self.emb is not None
+            q_vec = self._encode_query(query)
+            # Считаем косинусную близость блоками в float32 без аллокации полной копии матрицы
+            scores = np.full(self.total_chunks, -2.0, dtype=np.float32)
+            step = 8192
+            for s in range(0, self.total_chunks, step):
+                e = min(self.total_chunks, s + step)
+                sub_mask = mask[s:e]
+                if not np.any(sub_mask):
+                    continue
+                block = self.emb[s:e].astype(np.float32)
+                dots = block @ q_vec
+                dots[~sub_mask] = -2.0
+                scores[s:e] = dots
+
+            cand_n = min(max(top_k * 12, 150), int(np.sum(mask)))
+            if cand_n > 0:
+                top_idx = np.argpartition(scores, -cand_n)[-cand_n:]
+                top_idx = top_idx[np.argsort(scores[top_idx])[::-1]]
+                for rank_idx, cid in enumerate(top_idx):
+                    sc = float(scores[cid])
+                    if sc > -1.5:
+                        sem_ranks[int(cid)] = (rank_idx + 1, sc)
+
+        if mode in ("fts", "hybrid"):
+            fts_q = build_fts_query(query)
+            if fts_q:
+                sql = (
+                    "SELECT rowid AS id, -bm25(chunks_fts, 2.5, 1.0) AS score "
+                    "FROM chunks_fts WHERE chunks_fts MATCH ? "
+                    "ORDER BY score DESC LIMIT ?"
+                )
+                cand_limit = max(top_k * 15, 250)
+                try:
+                    fts_rows = self.con.execute(sql, (fts_q, cand_limit)).fetchall()
+                except sqlite3.OperationalError:
+                    fts_rows = []
+                r_pos = 0
+                for r in fts_rows:
+                    cid = int(r["id"])
+                    if mask[cid]:
+                        r_pos += 1
+                        fts_ranks[cid] = (r_pos, float(r["score"]))
+
+        # Слияние результатов
+        scored_ids: list[tuple[float, int]] = []
+        if mode == "semantic":
+            scored_ids = [(sc, cid) for cid, (_, sc) in sem_ranks.items()]
+        elif mode == "fts":
+            scored_ids = [(sc, cid) for cid, (_, sc) in fts_ranks.items()]
+        else:
+            # Гибридный Reciprocal Rank Fusion (RRF) + бонус за совпадение в заголовке работы
+            rrf_k = 50.0
+            q_stems = [
+                w[:5] for w in WORD_RE.findall(query.lower().replace("ё", "е")) if len(w) >= 4
+            ]
+            all_cands = set(sem_ranks.keys()) | set(fts_ranks.keys())
+            for cid in all_cands:
+                rrf = 0.0
+                if cid in sem_ranks:
+                    s_rank, s_cos = sem_ranks[cid]
+                    rrf += 1.15 / (rrf_k + s_rank) + max(0.0, s_cos) * 0.015
+                if cid in fts_ranks:
+                    f_rank, _ = fts_ranks[cid]
+                    rrf += 0.95 / (rrf_k + f_rank)
+                if q_stems:
+                    t_low = self.chunk_titles[cid].lower().replace("ё", "е")
+                    hits = sum(1 for st in q_stems if st in t_low)
+                    if hits:
+                        rrf += 0.004 * hits
+                scored_ids.append((rrf, cid))
+
+        scored_ids.sort(reverse=True)
+        chosen = scored_ids[:top_k]
+        if not chosen:
+            return [], (time.perf_counter() - t0) * 1000.0
+
+        placeholders = ",".join("?" for _ in chosen)
+        id_list = [cid for _, cid in chosen]
+        db_rows = {
+            int(r["id"]): r
+            for r in self.con.execute(
+                f"SELECT * FROM chunks WHERE id IN ({placeholders})", id_list
+            ).fetchall()
+        }
+
+        results: list[dict] = []
+        for final_sc, cid in chosen:
+            r = db_rows[cid]
+            vol = int(r["volume"])
+            results.append({
+                "id": cid,
+                "volume": vol,
+                "page": int(r["page"]),
+                "line_start": int(r["line_start"]),
+                "line_end": int(r["line_end"]),
+                "is_notes": bool(r["is_notes"]),
+                "work_title": r["work_title"],
+                "citation": f"В. И. Ленин. ПСС, 5-е изд., т. {vol}, с. {r['page']}",
+                "file_ref": f"text/tom_{vol:02d}.txt:{r['line_start']}-{r['line_end']}",
+                "score": round(final_sc, 5),
+                "sem_cos": round(sem_ranks[cid][1], 4) if cid in sem_ranks else None,
+                "fts_bm25": round(fts_ranks[cid][1], 3) if cid in fts_ranks else None,
+                "text": r["text"],
+            })
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return results, elapsed_ms
+
+
+def print_results(query: str, results: list[dict], elapsed_ms: float, mode: str) -> None:
+    print(f"\nЗапрос: «{query}» | режим: {mode} | найдено: {len(results)} | {elapsed_ms:.1f} мс")
+    print("─" * 88)
+    if not results:
+        print("Ничего не найдено по заданным условиям.")
+        return
+    for idx, r in enumerate(results, 1):
+        badges = []
+        if r["sem_cos"] is not None:
+            badges.append(f"cos={r['sem_cos']:.3f}")
+        if r["fts_bm25"] is not None:
+            badges.append(f"bm25={r['fts_bm25']:.1f}")
+        if r["is_notes"]:
+            badges.append("примечания")
+        b_str = f" [{', '.join(badges)}]" if badges else ""
+        print(f"{idx}. {r['citation']}  ({r['file_ref']}){b_str}")
+        print(f"   Работа: {r['work_title']}")
+        print(f"   {highlight_snippet(r['text'], query)}")
+        print()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Семантический и полнотекстовый поиск по 55 томам ПСС В. И. Ленина"
+    )
+    ap.add_argument("query", nargs="*", help="Поисковый запрос (по смыслу или цитате)")
+    ap.add_argument(
+        "-m", "--mode", choices=["hybrid", "semantic", "fts"], default="hybrid",
+        help="Режим поиска: hybrid (по умолчанию), semantic (векторный), fts (лексический BM25)"
+    )
+    ap.add_argument("-k", "--top", type=int, default=10, help="Число результатов (по умолчанию 10)")
+    ap.add_argument("--vol", type=str, default=None, help="Фильтр томов, напр. '33' или '31-35' или '1,2,33'")
+    ap.add_argument("--work", type=str, default=None, help="Фильтр по подстроке в названии работы")
+    ap.add_argument("--with-notes", action="store_true", help="Включить примечания и указатели")
+    ap.add_argument("--json", action="store_true", help="Вывести результаты в формате JSON")
+    ap.add_argument("-i", "--interactive", action="store_true", help="Интерактивный режим поиска")
+    args = ap.parse_args()
+
+    vols = parse_vol_spec(args.vol)
+    engine = LeninSearchEngine(load_semantic=(args.mode != "fts"))
+
+    if args.interactive or not args.query:
+        print(
+            f"Интерактивный поиск по 55 томам ПССЛ ({engine.total_chunks:,} фрагментов, режим={args.mode}).\n"
+            "Введите запрос или :q для выхода."
+        )
+        while True:
+            try:
+                q = input("\nпоиск> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not q or q in (":q", "exit", "quit"):
+                break
+            res, ms = engine.search(
+                q, mode=args.mode, top_k=args.top,
+                vols=vols, with_notes=args.with_notes, work_substr=args.work,
+            )
+            print_results(q, res, ms, args.mode)
+        return 0
+
+    query_str = " ".join(args.query).strip()
+    res, ms = engine.search(
+        query_str, mode=args.mode, top_k=args.top,
+        vols=vols, with_notes=args.with_notes, work_substr=args.work,
+    )
+    if args.json:
+        print(json.dumps({"query": query_str, "mode": args.mode, "elapsed_ms": round(ms, 2), "results": res},
+                         ensure_ascii=False, indent=2))
+    else:
+        print_results(query_str, res, ms, args.mode)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

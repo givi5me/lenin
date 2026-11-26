@@ -1,0 +1,20 @@
+# Python / окружение
+.venv/
+__pycache__/
+*.py[cod]
+
+# Крупные локальные архивы сканов и несжатые текстовые тома
+/raw/
+/text/
+/logs_*.txt
+
+# Локальные индексные базы CLI (воспроизводятся через tools/build_search_index.py;
+# сжатый веб-индекс и тексты 55 томов уже лежат в docs/data/)
+/index/search.db
+/index/embeddings.f16.npy
+/index/headings_all.json
+
+# Промежуточные рабочие дампы сопоставления (все итоговые .md и .tsv сохранены)
+/compare/work/
+/compare/*.json
+/compare/diff_text/*.json

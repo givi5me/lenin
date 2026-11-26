@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>В. И. Ленин — Полное собрание сочинений (55 томов): смысловой поиск и корпус</title>
+  <meta name="description" content="Смысловой (нейросетевой) и полнотекстовый поиск по всем 55 томам 5-го издания Полного собрания сочинений В. И. Ленина, чтение томов и текстологическое сравнение изданий.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container">
+      <div class="header-top">
+        <div>
+          <div class="brand-kicker">Цифровой архив и нейросетевой указатель · ПССЛ, 5-е изд. (1958–1967)</div>
+          <h1 class="brand-title">В. И. Ленин — Полное собрание сочинений</h1>
+          <p class="brand-subtitle">Смысловой и словарный поиск по всем 55 томам прямо в браузере, чтение произведений и сопоставление с 1-м, 2-м и 4-м изданиями</p>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="themeBtn" class="btn-ghost" title="Переключить тему оформления">Тема</button>
+          <a href="https://github.com/givi5me/lenin" target="_blank" rel="noopener" class="btn-ghost">GitHub</a>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Разделы">
+        <button type="button" class="nav-tab active" data-tab="search">Смысловой поиск</button>
+        <button type="button" class="nav-tab" data-tab="volumes">Все 55 томов (чтение)</button>
+        <button type="button" class="nav-tab" data-tab="research">Сравнение изданий (исследование)</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Индикатор состояния индекса -->
+    <div id="loaderBox" class="loader-box" role="status" aria-live="polite">
+      <div class="loader-row">
+        <span id="loaderText">Загрузка нейросетевого индекса 55 томов…</span>
+        <span id="loaderDetail">подготовка</span>
+      </div>
+      <div id="progressTrack" class="progress-track">
+        <div id="progressFill" class="progress-fill"></div>
+      </div>
+    </div>
+
+    <!-- ВКЛАДКА 1: ПОИСК -->
+    <section id="tab-search">
+      <form id="searchForm" class="search-panel" autocomplete="off">
+        <div class="search-bar">
+          <div class="search-input-wrap">
+            <input
+              id="queryInput"
+              class="search-input"
+              type="search"
+              placeholder="Введите вопрос по смыслу, тему, понятие или точную фразу…"
+              aria-label="Поисковый запрос"
+              autofocus
+            >
+            <button type="button" id="clearQueryBtn" class="clear-btn" title="Очистить запрос" hidden>&times;</button>
+          </div>
+          <button type="submit" id="searchSubmitBtn" class="btn-primary" disabled>Загрузка…</button>
+        </div>
+
+        <div class="examples-wrap">
+          <span class="examples-label">Примеры по смыслу:</span>
+          <button type="button" class="chip" data-q="отмирание государства при переходе к коммунизму">отмирание государства при коммунизме</button>
+          <button type="button" class="chip" data-q="борьба с бюрократизмом, волокитой и проверка исполнения">бюрократизм и проверка исполнения</button>
+          <button type="button" class="chip" data-q="электрификация страны и крупная машинная индустрия">электрификация и крупная промышленность</button>
+          <button type="button" class="chip" data-q="отношение марксистской рабочей партии к религии и церкви">марксизм и религия</button>
+          <button type="button" class="chip" data-q="замена продразверстки продналогом и свобода местного оборота">продналог и введение НЭПа</button>
+          <button type="button" class="chip" data-q="монополии, финансовый капитал и раздел мира">монополии и финансовый капитал</button>
+        </div>
+
+        <div class="filters-row">
+          <div class="filter-group">
+            <label for="modeSelect">Режим:</label>
+            <select id="modeSelect" class="select-ctrl">
+              <option value="hybrid" selected>Гибридный (смысл + слова)</option>
+              <option value="semantic">Смысловой (нейросетевой)</option>
+              <option value="lexical">Словарный (по основам слов)</option>
+            </select>
+          </div>
+
+          <div class="filter-group">
+            <label for="volPresetSelect">Тома:</label>
+            <select id="volPresetSelect" class="select-ctrl">
+              <option value="" selected>Все 55 томов</option>
+              <option value="1-10">Тт. 1–10 (1893–1905)</option>
+              <option value="11-20">Тт. 11–20 (1905–1911)</option>
+              <option value="21-30">Тт. 21–30 (1912–1916)</option>
+              <option value="31-35">Тт. 31–35 (1917 — март 1918)</option>
+              <option value="36-45">Тт. 36–45 (1918–1923)</option>
+              <option value="46-55">Тт. 46–55 (Письма 1893–1923)</option>
+              <option value="custom">Указать вручную…</option>
+            </select>
+            <input id="volCustomInput" class="vol-custom-input" type="text" placeholder="напр. 33, 36-38" hidden>
+          </div>
+
+          <div class="filter-group">
+            <label for="limitSelect">Показать:</label>
+            <select id="limitSelect" class="select-ctrl">
+              <option value="15" selected>15 фрагментов</option>
+              <option value="30">30 фрагментов</option>
+              <option value="50">50 фрагментов</option>
+            </select>
+          </div>
+
+          <label class="checkbox-label">
+            <input type="checkbox" id="withNotesCheck">
+            <span>Включая примечания и указатели</span>
+          </label>
+        </div>
+      </form>
+
+      <div id="resultsSummary" class="results-summary" hidden></div>
+      <div id="resultsContainer"></div>
+    </section>
+
+    <!-- ВКЛАДКА 2: ВСЕ 55 ТОМОВ -->
+    <section id="tab-volumes" hidden>
+      <div class="vols-layout">
+        <aside id="volsSidebar" class="vols-sidebar" aria-label="Список томов"></aside>
+        <div id="volDetail" class="vol-detail">
+          <p>Выберите том слева для просмотра оглавления и чтения работ.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ВКЛАДКА 3: ИССЛЕДОВАНИЕ ИЗДАНИЙ -->
+    <section id="tab-research" hidden>
+      <article class="research-article">
+        <h2>Сопоставление 1-го, 2-го и 4-го изданий Сочинений В. И. Ленина с 5-м изданием (ПССЛ)</h2>
+        <p>
+          В рамках проекта проверена распространённая гипотеза о том, что в первых прижизненных и ранних посмертных изданиях Сочинений В. И. Ленина состав и тексты существенно отличались от 5-го издания из-за позднейшей политической правки. Для проверки были собраны полные цифровые копии <strong>1-го (26 книг, 1920–1927)</strong>, <strong>2-го (30 томов, 1925–1934)</strong>, <strong>4-го (45 томов + справочные тома, 1941–1967)</strong> и <strong>5-го (55 томов, 1958–1967)</strong> изданий.
+        </p>
+
+        <div class="stat-grid">
+          <div class="stat-card">
+            <div class="stat-num">55 томов</div>
+            <div class="stat-desc">Полный корпус 5-го издания ПССЛ (~9 000 произведений, 11 188 заголовков и разделов), сверенный с печатными сканами</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-num">0.961</div>
+            <div class="stat-desc">Среднее пословное сходство фрагментов 4-го и 5-го изданий при покрытии якорей 99% и совпадении объёма 99%</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-num">47 и +103</div>
+            <div class="stat-desc">47 документов ранних изданий не вошли в ПССЛ (снята ложная атрибуция / дубли); добавлено 36 новых и 67 впервые на русском</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-num">98,6%</div>
+            <div class="stat-desc">Подтверждённых ссылок «Таблицы соответствия томов и страниц 4 и 5 изданий» (18 732 строки по координатам сканов)</div>
+          </div>
+        </div>
+
+        <h3>Главные выводы проверки</h3>
+        <ul>
+          <li><strong>Полнота электронной версии 5-го издания:</strong> сверка всех томов с печатными сканами (<code>archive.org/details/lenin-pss-5</code>) подтвердила, что электронный корпус не имеет «вырезанных» томов или работ относительно печатного издания.</li>
+          <li><strong>Документированная работа редакции вместо тайных купюр:</strong> в справочном томе к 4-му изданию опубликованы четыре открытых редакторских списка:
+            <ul>
+              <li><em>Список 4 (47 документов, не вошедших в ПССЛ):</em> 16 текстов исключены как ошибочно приписанные Ленину (в т. ч. меньшевистские и редакционные статьи), 23 — подписанные Лениным в должностном порядке, но написанные другими авторами, и 8 — дословные дубликаты или копии уже включённых в ПССЛ писем и тезисов.</li>
+              <li><em>Списки 1 и 2:</em> в ПССЛ впервые включено 36 вновь атрибутированных произведений Ленина и 67 работ, впервые переведённых на русский язык.</li>
+              <li><em>Список 3 (733 записи):</em> уточнены редакционные заголовки и датировки (старый/новый стиль, месяц написания).</li>
+            </ul>
+          </li>
+          <li><strong>Посекционное выравнивание текстов (2-е, 4-е и 5-е издания):</strong> автоматическое выравнивание по 8-словным якорям каждые ~200 слов на выборке из 13 крупных и малых работ показало дословное совпадение авторского текста (за вычетом шума OCR ранних сканов и сдвига подстрочных примечаний при вёрстке).</li>
+        </ul>
+
+        <h3>Посекционное сходство на контрольной выборке из 13 работ</h3>
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Произведение</th>
+                <th>Том ПССЛ</th>
+                <th>2-е изд.: покрытие / сходство</th>
+                <th>4-е изд.: покрытие / сходство</th>
+                <th>Объём (4-е к 5-му)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>Государство и революция</td><td>33</td><td>97% / 0.938</td><td>99% / 0.969</td><td>100%</td></tr>
+              <tr><td>Пролетарская революция и ренегат Каутский</td><td>37</td><td>99% / 0.931</td><td>99% / 0.957</td><td>99%</td></tr>
+              <tr><td>Что делать? (длинные подстрочные сноски)</td><td>6</td><td>96% / 0.837</td><td>95% / 0.852</td><td>100%</td></tr>
+              <tr><td>Удержат ли большевики государственную власть?</td><td>34</td><td>96% / 0.948</td><td>98% / 0.977</td><td>100%</td></tr>
+              <tr><td>Грозящая катастрофа и как с ней бороться</td><td>34</td><td>89% / 0.914</td><td>100% / 0.951</td><td>100%</td></tr>
+              <tr><td>О конституционных иллюзиях</td><td>34</td><td>95% / 0.905</td><td>100% / 0.976</td><td>100%</td></tr>
+              <tr><td>Об отношении рабочей партии к религии</td><td>17</td><td>100% / 0.948</td><td>100% / 0.976</td><td>100%</td></tr>
+              <tr><td>Как организовать соревнование?</td><td>35</td><td>92% / 0.905</td><td>100% / 0.986</td><td>100%</td></tr>
+              <tr><td>Уроки революции</td><td>19</td><td>89% / 0.948</td><td>89% / 0.960</td><td>99%</td></tr>
+              <tr><td>Начало бонапартизма</td><td>34</td><td>83% / 0.955</td><td>100% / 0.970</td><td>98%</td></tr>
+              <tr><td>Задачи нашей партии в интернационале</td><td>34</td><td>100% / 0.924</td><td>100% / 0.975</td><td>99%</td></tr>
+              <tr><td>О чистке партии</td><td>44</td><td>100% / 0.962</td><td>100% / 0.974</td><td>98%</td></tr>
+              <tr><td>Большевики должны взять власть</td><td>34</td><td>100% / 0.950</td><td>100% / 0.971</td><td>99%</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p style="margin-top: 18px;">
+          Полные отчёты, TSV-таблицы и воспроизводимые скрипты доступны в репозитории проекта:
+          <a href="https://github.com/givi5me/lenin/blob/main/compare/OTCHET_GIPOTEZA.md" target="_blank" rel="noopener">compare/OTCHET_GIPOTEZA.md</a>,
+          <a href="https://github.com/givi5me/lenin/blob/main/compare/index45_lists.md" target="_blank" rel="noopener">compare/index45_lists.md</a>,
+          <a href="https://github.com/givi5me/lenin/blob/main/compare/diff_text/_svodka.md" target="_blank" rel="noopener">compare/diff_text/_svodka.md</a>.
+        </p>
+      </article>
+    </section>
+  </main>
+
+  <!-- Модальное окно чтения в контексте тома -->
+  <div id="readerBackdrop" class="modal-backdrop" hidden>
+    <div class="reader-modal" role="dialog" aria-modal="true" aria-labelledby="readerTitle">
+      <div class="reader-header">
+        <div>
+          <div id="readerMeta" class="brand-kicker">Том</div>
+          <h3 id="readerTitle" style="margin: 2px 0 0; font-family: var(--font-serif);">Чтение</h3>
+        </div>
+        <button type="button" id="closeReaderBtn" class="btn-ghost">Закрыть (Esc)</button>
+      </div>
+      <div id="readerBody" class="reader-body"></div>
+      <div class="reader-footer">
+        <button type="button" id="readerPrevBtn" class="btn-sm">&larr; Назад по тому</button>
+        <span id="readerRangeInfo" style="font-size: 0.82rem; color: var(--text-muted);"></span>
+        <button type="button" id="readerNextBtn" class="btn-sm">Дальше по тому &rarr;</button>
+      </div>
+    </div>
+  </div>
+
+  <footer class="site-footer">
+    <div class="container">
+      Поисковая система работает полностью локально в вашем браузере на мультиязычных эмбеддингах
+      <code>potion-multilingual-128M</code> (Matryoshka 128d int8 + инвертированный индекс основ слов).
+      Запросы никуда не отправляются. · <a href="https://github.com/givi5me/lenin" target="_blank" rel="noopener">Исходный код и таблицы в GitHub</a>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
