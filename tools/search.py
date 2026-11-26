@@ -63,33 +63,67 @@ def parse_vol_spec(spec: str | None) -> set[int] | None:
     return vols or None
 
 
+STOPWORDS_SHORT = {
+    "не", "ни", "на", "по", "из", "за", "от", "до", "об", "со", "во", "ко",
+    "же", "ли", "бы", "то", "но", "да", "он", "мы", "вы", "им", "их", "ее",
+    "его", "они", "она", "оно", "что", "как", "при", "для", "или", "про",
+    "без", "над", "под", "так", "уже", "еще", "все", "это", "тут", "там",
+}
+
+
+def is_quoted_phrase(query: str) -> bool:
+    s = query.strip()
+    return len(s) >= 3 and (
+        (s.startswith('"') and s.endswith('"'))
+        or (s.startswith("«") and s.endswith("»"))
+    )
+
+
+def build_exact_fts_query(query: str) -> str:
+    words = [w for w in WORD_RE.findall(query.lower()) if len(w) >= 1]
+    return ('"' + " ".join(words) + '"') if len(words) >= 2 else (f'"{words[0]}"' if words else "")
+
+
 def build_fts_query(query: str, exact_phrase: bool = False) -> str:
-    words = [w for w in WORD_RE.findall(query.lower()) if len(w) >= 2]
-    if not words:
+    all_words = [w for w in WORD_RE.findall(query.lower()) if len(w) >= 2]
+    if not all_words:
         return ""
-    if exact_phrase or (query.strip().startswith('"') and query.strip().endswith('"')):
-        return '"' + " ".join(words) + '"'
-    # Используем префикс по основе слова (первые 5-7 букв) с оператором OR для устойчивости к падежам
+    if exact_phrase or is_quoted_phrase(query):
+        return build_exact_fts_query(query)
+
+    content_words = [w for w in all_words if len(w) >= 4 or w not in STOPWORDS_SHORT]
+    target_words = content_words if content_words else all_words
+
     terms = []
-    for w in words:
+    for w in target_words:
         stem = w[:6] if len(w) >= 7 else (w[:5] if len(w) >= 6 else w)
         terms.append(f'"{stem}"*')
+
+    phrase_clause = f'"{ " ".join(all_words) }"' if len(all_words) >= 2 else ""
     if len(terms) == 1:
-        return terms[0]
-    # Комбинация: приоритет совпадению всех основ + мягкий OR
+        return f"{phrase_clause} OR {terms[0]}" if phrase_clause else terms[0]
     and_part = "(" + " AND ".join(terms) + ")"
     or_part = "(" + " OR ".join(terms) + ")"
+    if phrase_clause:
+        return f"{phrase_clause} OR {and_part} OR {or_part}"
     return f"{and_part} OR {or_part}"
 
 
 def highlight_snippet(text: str, query: str, max_chars: int = 460) -> str:
     clean = re.sub(r"\s+", " ", text).strip()
-    q_words = [w.lower().replace("ё", "е") for w in WORD_RE.findall(query) if len(w) >= 3]
+    low = clean.lower().replace("ё", "е")
+    all_q_words = [w.lower().replace("ё", "е") for w in WORD_RE.findall(query) if len(w) >= 1]
+    q_words = [w for w in all_q_words if len(w) >= 3 and w not in STOPWORDS_SHORT] or [
+        w for w in all_q_words if len(w) >= 2
+    ]
     stems = [w[:5] for w in q_words]
 
     best_pos = 0
-    if stems:
-        low = clean.lower().replace("ё", "е")
+    phrase_str = " ".join(all_q_words)
+    phrase_m = re.search(r"\b" + r"\W+".join(re.escape(w) for w in all_q_words) + r"\b", low) if len(all_q_words) >= 2 else None
+    if phrase_m:
+        best_pos = max(0, phrase_m.start() - 80)
+    elif stems:
         for st in stems:
             idx = low.find(st)
             if idx != -1:
@@ -109,12 +143,20 @@ def highlight_snippet(text: str, query: str, max_chars: int = 460) -> str:
             snippet = snippet[:last_sp]
         snippet = snippet + " …"
 
-    if stems and sys.stdout.isatty():
-        pat = re.compile(
-            r"\b(" + "|".join(re.escape(st) + r"[а-яёa-z0-9]*" for st in stems) + r")",
-            re.IGNORECASE,
-        )
-        snippet = pat.sub(r"\033[1;33m\1\033[0m", snippet)
+    if sys.stdout.isatty():
+        if len(all_q_words) >= 2 and phrase_str:
+            p_pat = re.compile(
+                r"\b(" + r"[^\wа-яё]+".join(re.escape(w).replace("е", "[её]") for w in all_q_words) + r")\b",
+                re.IGNORECASE,
+            )
+            if p_pat.search(snippet):
+                return p_pat.sub(r"\033[1;33m\1\033[0m", snippet)
+        if stems:
+            pat = re.compile(
+                r"\b(" + "|".join(re.escape(st).replace("е", "[её]") + r"[а-яёa-z0-9]*" for st in stems) + r")",
+                re.IGNORECASE,
+            )
+            snippet = pat.sub(r"\033[1;33m\1\033[0m", snippet)
     return snippet
 
 
@@ -202,8 +244,29 @@ class LeninSearchEngine:
 
         sem_ranks: dict[int, tuple[int, float]] = {}
         fts_ranks: dict[int, tuple[int, float]] = {}
+        exact_ranks: dict[int, tuple[int, float]] = {}
 
-        if mode in ("semantic", "hybrid"):
+        effective_mode = "exact" if (mode == "exact" or is_quoted_phrase(query)) else mode
+
+        if effective_mode in ("exact", "fts", "hybrid"):
+            ex_q = build_exact_fts_query(query)
+            if ex_q:
+                try:
+                    ex_rows = self.con.execute(
+                        "SELECT rowid AS id, -bm25(chunks_fts, 2.5, 1.0) AS score "
+                        "FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY score DESC LIMIT 200",
+                        (ex_q,),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    ex_rows = []
+                epos = 0
+                for r in ex_rows:
+                    cid = int(r["id"])
+                    if mask[cid]:
+                        epos += 1
+                        exact_ranks[cid] = (epos, float(r["score"]))
+
+        if effective_mode in ("semantic", "hybrid"):
             assert self.emb is not None
             q_vec = self._encode_query(query)
             # Считаем косинусную близость блоками в float32 без аллокации полной копии матрицы
@@ -228,7 +291,7 @@ class LeninSearchEngine:
                     if sc > -1.5:
                         sem_ranks[int(cid)] = (rank_idx + 1, sc)
 
-        if mode in ("fts", "hybrid"):
+        if effective_mode in ("fts", "hybrid"):
             fts_q = build_fts_query(query)
             if fts_q:
                 sql = (
@@ -250,19 +313,29 @@ class LeninSearchEngine:
 
         # Слияние результатов
         scored_ids: list[tuple[float, int]] = []
-        if mode == "semantic":
+        if effective_mode == "exact":
+            scored_ids = [(sc, cid) for cid, (_, sc) in exact_ranks.items()]
+        elif effective_mode == "semantic":
             scored_ids = [(sc, cid) for cid, (_, sc) in sem_ranks.items()]
-        elif mode == "fts":
-            scored_ids = [(sc, cid) for cid, (_, sc) in fts_ranks.items()]
+        elif effective_mode == "fts":
+            all_lex = set(exact_ranks.keys()) | set(fts_ranks.keys())
+            for cid in all_lex:
+                sc = (exact_ranks[cid][1] + 100.0 if cid in exact_ranks else 0.0) + (
+                    fts_ranks[cid][1] if cid in fts_ranks else 0.0
+                )
+                scored_ids.append((sc, cid))
         else:
-            # Гибридный Reciprocal Rank Fusion (RRF) + бонус за совпадение в заголовке работы
+            # Гибридный Reciprocal Rank Fusion (RRF) + приоритет точной фразы + бонус в заголовке
             rrf_k = 50.0
             q_stems = [
                 w[:5] for w in WORD_RE.findall(query.lower().replace("ё", "е")) if len(w) >= 4
             ]
-            all_cands = set(sem_ranks.keys()) | set(fts_ranks.keys())
+            all_cands = set(sem_ranks.keys()) | set(fts_ranks.keys()) | set(exact_ranks.keys())
             for cid in all_cands:
                 rrf = 0.0
+                if cid in exact_ranks:
+                    e_rank, _ = exact_ranks[cid]
+                    rrf += 2.5 / (10.0 + e_rank)
                 if cid in sem_ranks:
                     s_rank, s_cos = sem_ranks[cid]
                     rrf += 1.15 / (rrf_k + s_rank) + max(0.0, s_cos) * 0.015
@@ -305,8 +378,11 @@ class LeninSearchEngine:
                 "citation": f"В. И. Ленин. ПСС, 5-е изд., т. {vol}, с. {r['page']}",
                 "file_ref": f"text/tom_{vol:02d}.txt:{r['line_start']}-{r['line_end']}",
                 "score": round(final_sc, 5),
+                "exact_match": cid in exact_ranks,
                 "sem_cos": round(sem_ranks[cid][1], 4) if cid in sem_ranks else None,
-                "fts_bm25": round(fts_ranks[cid][1], 3) if cid in fts_ranks else None,
+                "fts_bm25": round(fts_ranks[cid][1], 3) if cid in fts_ranks else (
+                    round(exact_ranks[cid][1], 3) if cid in exact_ranks else None
+                ),
                 "text": r["text"],
             })
 
@@ -322,6 +398,8 @@ def print_results(query: str, results: list[dict], elapsed_ms: float, mode: str)
         return
     for idx, r in enumerate(results, 1):
         badges = []
+        if r.get("exact_match"):
+            badges.append("точная фраза")
         if r["sem_cos"] is not None:
             badges.append(f"cos={r['sem_cos']:.3f}")
         if r["fts_bm25"] is not None:
@@ -341,8 +419,8 @@ def main() -> int:
     )
     ap.add_argument("query", nargs="*", help="Поисковый запрос (по смыслу или цитате)")
     ap.add_argument(
-        "-m", "--mode", choices=["hybrid", "semantic", "fts"], default="hybrid",
-        help="Режим поиска: hybrid (по умолчанию), semantic (векторный), fts (лексический BM25)"
+        "-m", "--mode", choices=["hybrid", "semantic", "fts", "exact"], default="hybrid",
+        help="Режим поиска: hybrid (по умолчанию), semantic (векторный), fts (BM25), exact (точная фраза)"
     )
     ap.add_argument("-k", "--top", type=int, default=10, help="Число результатов (по умолчанию 10)")
     ap.add_argument("--vol", type=str, default=None, help="Фильтр томов, напр. '33' или '31-35' или '1,2,33'")

@@ -358,6 +358,47 @@
     return Array.from(stems);
   }
 
+  function isQuotedPhrase(q) {
+    const s = q.trim();
+    return s.length >= 3 && (
+      (s.startsWith('"') && s.endsWith('"')) ||
+      (s.startsWith("«") && s.endsWith("»"))
+    );
+  }
+
+  function extractQueryWords(query, minLen = 1) {
+    const norm = query.toLowerCase().replace(/ё/g, "е");
+    const matches = norm.match(WORD_RE) || [];
+    return matches.filter((w) => w.length >= minLen);
+  }
+
+  function buildExactPhraseRegex(query) {
+    const words = extractQueryWords(query, 1);
+    if (words.length === 0) return null;
+    const parts = words.map((w) => escapeRegex(w).replace(/е/g, "[её]"));
+    return new RegExp(`(^|[^0-9a-zа-яё])(${parts.join("[^0-9a-zа-яё]+")})(?=$|[^0-9a-zа-яё])`, "i");
+  }
+
+  function makeResultItem(cid, finalScore, semRankMap, lexRankMap, isExact = false) {
+    const sem = semRankMap.get(cid);
+    const lex = lexRankMap.get(cid);
+    const wid = state.meta.chunks.work[cid];
+    return {
+      cid,
+      vol: state.chunkVol[cid],
+      page: state.meta.chunks.page[cid],
+      line: state.meta.chunks.line[cid],
+      workId: wid,
+      workTitle: state.meta.works[wid][3],
+      isNotes: state.chunkNotes[cid] === 1,
+      localIdx: state.meta.chunks.lidx[cid],
+      score: finalScore,
+      semCos: sem ? sem[1] : null,
+      hasLex: Boolean(lex),
+      isExact,
+    };
+  }
+
   function runSearchEngine(query, mode, limit, volAllowed, withNotes) {
     const t0 = performance.now();
     const nChunks = state.meta.total_chunks;
@@ -365,6 +406,7 @@
     const chunkVol = state.chunkVol;
     const chunkNotes = state.chunkNotes;
     const workIds = state.meta.chunks.work;
+    const effectiveMode = isQuotedPhrase(query) ? "exact" : mode;
 
     // 1. Маска допустимых фрагментов
     const mask = new Uint8Array(nChunks);
@@ -378,7 +420,7 @@
     const semTopN = Math.max(limit * 10, 160);
     const semRankMap = new Map(); // cid -> [rank1, cos]
 
-    if (mode === "semantic" || mode === "hybrid") {
+    if (effectiveMode === "semantic" || effectiveMode === "hybrid") {
       const qVec = encodeQuery128(query);
       const qScaled = new Float32Array(dim);
       for (let d = 0; d < dim; d++) qScaled[d] = qVec[d] / 127.0;
@@ -407,13 +449,18 @@
     }
 
     // 3. Словарное ранжирование по инвертированному индексу 7-буквенных основ
-    const lexRankMap = new Map(); // cid -> [rank1, idfSum]
-    if (mode === "lexical" || mode === "hybrid") {
-      const stems7 = extractQueryStems(query, 7, 4);
+    const lexRankMap = new Map(); // cid -> [rank1, score]
+    const fullStemHits = [];      // фрагменты, содержащие ВСЕ длинные основы запроса
+    const stems7 = extractQueryStems(query, 7, 4);
+    let indexedStemsCount = 0;
+
+    if (effectiveMode === "lexical" || effectiveMode === "hybrid" || effectiveMode === "exact") {
       const lexAcc = new Map();
+      const lexHits = new Map();
       for (const st of stems7) {
         const deltas = state.lexIndex[st];
         if (!deltas) continue;
+        indexedStemsCount++;
         const df = deltas.length;
         const idf = Math.log(1 + nChunks / df);
         let cid = 0;
@@ -421,12 +468,26 @@
           cid = k === 0 ? deltas[0] : cid + deltas[k];
           if (mask[cid]) {
             lexAcc.set(cid, (lexAcc.get(cid) || 0) + idf);
+            lexHits.set(cid, (lexHits.get(cid) || 0) + 1);
           }
         }
       }
+
+      if (indexedStemsCount > 0) {
+        for (const [cid, cnt] of lexHits.entries()) {
+          if (cnt === indexedStemsCount) {
+            fullStemHits.push(cid);
+          }
+          if (cnt > 1) {
+            const bonus = cnt === indexedStemsCount ? 8.0 : 0.0;
+            lexAcc.set(cid, lexAcc.get(cid) * (1 + 0.65 * (cnt - 1)) + bonus);
+          }
+        }
+      }
+
       // Дополнительная проверка совпадения в названиях работ (для коротких слов 3+ буквы)
       const shortStems = extractQueryStems(query, 5, 3);
-      if (shortStems.length > 0) {
+      if (shortStems.length > 0 && effectiveMode !== "exact") {
         for (let cid = 0; cid < nChunks; cid++) {
           if (!mask[cid]) continue;
           const wTitle = state.workLower[workIds[cid]];
@@ -442,19 +503,20 @@
 
       const lexCands = Array.from(lexAcc.entries());
       lexCands.sort((a, b) => b[1] - a[1]);
-      const takeLex = Math.min(Math.max(limit * 12, 220), lexCands.length);
+      const takeLex = Math.min(Math.max(limit * 12, 240), lexCands.length);
       for (let r = 0; r < takeLex; r++) {
         lexRankMap.set(lexCands[r][0], [r + 1, lexCands[r][1]]);
       }
+      fullStemHits.sort((a, b) => (lexAcc.get(b) || 0) - (lexAcc.get(a) || 0));
     }
 
     // 4. Итоговое слияние (RRF в гибридном режиме)
     const scored = [];
-    if (mode === "semantic") {
+    if (effectiveMode === "semantic") {
       for (const [cid, [, cos]] of semRankMap.entries()) {
         scored.push([cos, cid]);
       }
-    } else if (mode === "lexical") {
+    } else if (effectiveMode === "lexical" || effectiveMode === "exact") {
       for (const [cid, [, lsc]] of lexRankMap.entries()) {
         scored.push([lsc, cid]);
       }
@@ -470,7 +532,7 @@
           sc += 1.15 / (rrfK + sem[0]) + Math.max(0, sem[1]) * 0.016;
         }
         if (lex) {
-          sc += 0.95 / (rrfK + lex[0]);
+          sc += 1.05 / (rrfK + lex[0]);
         }
         if (titleStems.length > 0) {
           const wt = state.workLower[workIds[cid]];
@@ -485,26 +547,18 @@
     }
 
     scored.sort((a, b) => b[0] - a[0]);
-    const topItems = scored.slice(0, limit).map(([finalScore, cid]) => {
-      const sem = semRankMap.get(cid);
-      const lex = lexRankMap.get(cid);
-      return {
-        cid,
-        vol: chunkVol[cid],
-        page: state.meta.chunks.page[cid],
-        line: state.meta.chunks.line[cid],
-        workId: workIds[cid],
-        workTitle: state.meta.works[workIds[cid]][3],
-        isNotes: chunkNotes[cid] === 1,
-        localIdx: state.meta.chunks.lidx[cid],
-        score: finalScore,
-        semCos: sem ? sem[1] : null,
-        hasLex: Boolean(lex),
-      };
-    });
+    const topItems = scored.slice(0, limit).map(([finalScore, cid]) =>
+      makeResultItem(cid, finalScore, semRankMap, lexRankMap, false)
+    );
 
     return {
       items: topItems,
+      effectiveMode,
+      fullStemHits,
+      indexedStemsCount,
+      mask,
+      semRankMap,
+      lexRankMap,
       elapsedMs: performance.now() - t0,
     };
   }
@@ -535,6 +589,17 @@
   function highlightHtml(text, query) {
     const safe = escapeHtml(text);
     if (!query) return safe;
+
+    const allWords = extractQueryWords(query, 1);
+    if (allWords.length >= 2) {
+      const phraseParts = allWords.map((w) => escapeRegex(w).replace(/е/g, "[её]"));
+      const phraseRe = new RegExp(`(^|[^0-9a-zа-яё])(${phraseParts.join("[^0-9a-zа-яё]+")})(?=$|[^0-9a-zа-яё])`, "gi");
+      if (phraseRe.test(safe)) {
+        phraseRe.lastIndex = 0;
+        return safe.replace(phraseRe, "$1<mark>$2</mark>");
+      }
+    }
+
     const rawStems = extractQueryStems(query, 5, 3);
     if (rawStems.length === 0) return safe;
 
@@ -570,7 +635,56 @@
       history.replaceState(null, "", `#${params.toString()}`);
     }
 
-    const { items, elapsedMs } = runSearchEngine(query, mode, limit, volAllowed, withNotes);
+    const res = runSearchEngine(query, mode, limit, volAllowed, withNotes);
+    let items = res.items;
+    const { effectiveMode, fullStemHits, indexedStemsCount, mask, semRankMap, lexRankMap } = res;
+
+    // Проверка точного вхождения фразы по текстам кандидатов (для фраз из 2+ слов или режима exact)
+    const phraseRe = buildExactPhraseRegex(query);
+    const qWords = extractQueryWords(query, 1);
+    if (phraseRe && effectiveMode !== "semantic" && (qWords.length >= 2 || effectiveMode === "exact")) {
+      let candsToCheck = [];
+      if (indexedStemsCount > 0) {
+        const candSet = new Set([
+          ...fullStemHits.slice(0, effectiveMode === "exact" ? 400 : 80),
+          ...items.map((it) => it.cid),
+        ]);
+        candsToCheck = Array.from(candSet);
+      } else if (effectiveMode === "exact") {
+        // Если фраза состоит только из коротких/сверхчастотных слов (не вошедших в индекс основ)
+        for (let cid = 0; cid < state.meta.total_chunks; cid++) {
+          if (mask[cid]) candsToCheck.push(cid);
+        }
+      }
+
+      if (candsToCheck.length > 0) {
+        const candVols = Array.from(new Set(candsToCheck.map((cid) => state.chunkVol[cid])));
+        try {
+          await Promise.all(candVols.map((v) => loadVolumeTexts(v)));
+          const exactMatchedItems = [];
+          const exactCidSet = new Set();
+          for (const cid of candsToCheck) {
+            const vTexts = await loadVolumeTexts(state.chunkVol[cid]);
+            const txt = vTexts[state.meta.chunks.lidx[cid]] || "";
+            const wTitle = state.meta.works[state.meta.chunks.work[cid]][3];
+            if (phraseRe.test(txt) || phraseRe.test(wTitle)) {
+              exactCidSet.add(cid);
+              exactMatchedItems.push(makeResultItem(cid, 1000.0, semRankMap, lexRankMap, true));
+            }
+          }
+          if (effectiveMode === "exact") {
+            items = exactMatchedItems.slice(0, limit);
+          } else if (exactMatchedItems.length > 0) {
+            const rest = items.filter((it) => !exactCidSet.has(it.cid));
+            items = [...exactMatchedItems, ...rest].slice(0, limit);
+          }
+        } catch (err) {
+          console.error(err);
+        }
+      } else if (effectiveMode === "exact") {
+        items = [];
+      }
+    }
 
     el.resultsSummary.hidden = false;
     if (items.length === 0) {
@@ -581,7 +695,7 @@
 
     el.resultsSummary.innerHTML =
       `<span>Показаны лучшие <strong>${items.length}</strong> совпадений по запросу «<strong>${escapeHtml(query)}</strong>»</span>` +
-      `<span>Расчёт по 55 томам: <strong>${elapsedMs.toFixed(1)} мс</strong></span>`;
+      `<span>Расчёт по 55 томам: <strong>${res.elapsedMs.toFixed(1)} мс</strong></span>`;
 
     // Подгружаем тексты только тех томов, которые попали в выдачу
     const neededVols = Array.from(new Set(items.map((it) => it.vol)));
@@ -600,10 +714,13 @@
       const citeStr = `В. И. Ленин. ПСС, 5-е изд., т. ${it.vol}, с. ${it.page}`;
 
       const badges = [];
+      if (it.isExact) {
+        badges.push(`<span class="badge badge-exact">точная фраза</span>`);
+      }
       if (it.semCos !== null) {
         badges.push(`<span class="badge badge-sem" title="Косинусная близость векторов">смысл: ${it.semCos.toFixed(3)}</span>`);
       }
-      if (it.hasLex) {
+      if (it.hasLex && !it.isExact) {
         badges.push(`<span class="badge badge-lex">словарное совпадение</span>`);
       }
       if (it.isNotes) {
@@ -817,7 +934,7 @@
     const q = params.get("q");
     const m = params.get("m");
     const notes = params.get("notes");
-    if (m && ["hybrid", "semantic", "lexical"].includes(m)) {
+    if (m && ["hybrid", "semantic", "lexical", "exact"].includes(m)) {
       el.modeSelect.value = m;
     }
     if (notes === "1") {

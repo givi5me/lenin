@@ -424,6 +424,11 @@ a:hover {
   background: var(--badge-lex-bg);
   color: var(--badge-lex-fg);
 }
+.badge-exact {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent);
+}
 .badge-notes {
   background: var(--surface-alt);
   color: var(--text-muted);
